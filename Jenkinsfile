@@ -23,6 +23,9 @@ pipeline {
     environment {
         ECR_REPOSITORY = 'docsensei'
         IMAGE_TAG = "build-${env.BUILD_NUMBER}-${env.GIT_COMMIT ?: 'local'}"
+        AWS_ACCESS_KEY_ID = credentials('docsensei-aws-access-key-id')
+        AWS_SECRET_ACCESS_KEY = credentials('docsensei-aws-secret-access-key')
+        
     }
 
     stages {
