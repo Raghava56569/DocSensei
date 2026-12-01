@@ -1,0 +1,183 @@
+pipeline {
+    // Configure a Linux agent with Docker, AWS CLI v2, curl, zip, and Python 3.
+    // AWS access should come from an EC2 instance profile or Jenkins credential
+    // integration; never commit access keys to this repository.
+    agent { label 'docker-aws' }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    parameters {
+        string(name: 'AWS_REGION', defaultValue: 'ap-south-2', description: 'AWS region')
+        string(name: 'AWS_ACCOUNT_ID', defaultValue: '', description: 'AWS account ID')
+        string(name: 'EB_APPLICATION', defaultValue: 'DocSensei', description: 'Elastic Beanstalk application')
+        string(name: 'EB_ENV_BLUE', defaultValue: 'DocSensei-blue', description: 'Blue environment name')
+        string(name: 'EB_ENV_GREEN', defaultValue: 'DocSensei-green', description: 'Green environment name')
+        string(name: 'EB_PRODUCTION_CNAME', defaultValue: '', description: 'Stable production Beanstalk CNAME used by GoDaddy www record')
+        booleanParam(name: 'PROMOTE_AFTER_HEALTH_CHECK', defaultValue: false, description: 'After health checks pass, request manual approval and swap production traffic')
+    }
+
+    environment {
+        ECR_REPOSITORY = 'docsensei'
+        IMAGE_TAG = "build-${env.BUILD_NUMBER}-${env.GIT_COMMIT ?: 'local'}"
+    }
+
+    stages {
+        stage('Preflight') {
+            steps {
+                sh '''
+                    set -eu
+                    test -n "$AWS_ACCOUNT_ID"
+                    test -n "$EB_PRODUCTION_CNAME"
+                    aws sts get-caller-identity --query Account --output text | grep -Fx "$AWS_ACCOUNT_ID"
+                    docker info >/dev/null
+                    python3 --version
+                '''
+            }
+        }
+
+        stage('Build image') {
+            steps {
+                sh '''
+                    set -eu
+                    docker build --platform linux/amd64 \
+                      --tag "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$IMAGE_TAG" .
+                '''
+            }
+        }
+
+        stage('Container smoke check') {
+            steps {
+                sh '''
+                    set -eu
+                    IMAGE="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$ECR_REPOSITORY:$IMAGE_TAG"
+                    NAME="docsensei-smoke-$BUILD_NUMBER"
+                    cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; }
+                    trap cleanup EXIT
+                    docker run --detach --name "$NAME" \
+                      --publish 127.0.0.1:5011:5000 \
+                      --env GROQ_API_KEY=smoke-test-placeholder \
+                      --env PINECONE_API_KEY=smoke-test-placeholder \
+                      "$IMAGE"
+                    for attempt in $(seq 1 60); do
+                      if curl --fail --silent http://127.0.0.1:5011/healthz >/dev/null; then
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+                    docker logs "$NAME"
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Push image') {
+            steps {
+                sh '''
+                    set -eu
+                    REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+                    aws ecr get-login-password --region "$AWS_REGION" \
+                      | docker login --username AWS --password-stdin "$REGISTRY"
+                    docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
+                '''
+            }
+        }
+
+        stage('Deploy to inactive environment') {
+            steps {
+                sh '''
+                    set -eu
+                    REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+                    ACTIVE_ENV=$(aws elasticbeanstalk describe-environments \
+                      --application-name "$EB_APPLICATION" \
+                      --query "Environments[?CNAME=='$EB_PRODUCTION_CNAME'].EnvironmentName | [0]" \
+                      --output text)
+                    test -n "$ACTIVE_ENV"
+                    test "$ACTIVE_ENV" != "None"
+                    if [ "$ACTIVE_ENV" = "$EB_ENV_BLUE" ]; then
+                      TARGET_ENV="$EB_ENV_GREEN"
+                    elif [ "$ACTIVE_ENV" = "$EB_ENV_GREEN" ]; then
+                      TARGET_ENV="$EB_ENV_BLUE"
+                    else
+                      echo "Production CNAME belongs to unexpected environment: $ACTIVE_ENV" >&2
+                      exit 1
+                    fi
+                    echo "$TARGET_ENV" > target-environment.txt
+
+                    mkdir -p deploy-bundle/.ebextensions
+                    python3 - "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" <<'PY'
+                    import json, sys
+                    with open('deploy-bundle/Dockerrun.aws.json', 'w', encoding='utf-8') as f:
+                        json.dump({
+                            'AWSEBDockerrunVersion': '1',
+                            'Image': {'Name': sys.argv[1], 'Update': 'true'},
+                            'Ports': [{'ContainerPort': '5000'}]
+                        }, f, indent=2)
+                    PY
+                    cp .ebextensions/healthcheck.config deploy-bundle/.ebextensions/
+                    (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
+
+                    BUCKET=$(aws elasticbeanstalk create-storage-location --query S3Bucket --output text)
+                    VERSION="docsensei-${BUILD_NUMBER}-${GIT_COMMIT:0:8}"
+                    KEY="application-versions/$VERSION.zip"
+                    aws s3 cp "deploy-${BUILD_NUMBER}.zip" "s3://$BUCKET/$KEY"
+                    aws elasticbeanstalk create-application-version \
+                      --application-name "$EB_APPLICATION" \
+                      --version-label "$VERSION" \
+                      --source-bundle S3Bucket="$BUCKET",S3Key="$KEY" \
+                      --process
+                    aws elasticbeanstalk update-environment \
+                      --environment-name "$TARGET_ENV" \
+                      --version-label "$VERSION"
+
+                    for attempt in $(seq 1 90); do
+                      STATUS=$(aws elasticbeanstalk describe-environments \
+                        --environment-names "$TARGET_ENV" \
+                        --query 'Environments[0].Status' --output text)
+                      HEALTH=$(aws elasticbeanstalk describe-environments \
+                        --environment-names "$TARGET_ENV" \
+                        --query 'Environments[0].Health' --output text)
+                      if [ "$STATUS" = "Ready" ] && [ "$HEALTH" = "Green" ]; then break; fi
+                      if [ "$STATUS" = "Terminated" ] || [ "$HEALTH" = "Red" ]; then
+                        echo "Deployment failed: status=$STATUS health=$HEALTH" >&2
+                        exit 1
+                      fi
+                      sleep 20
+                    done
+                    test "$STATUS" = "Ready"
+                    CNAME=$(aws elasticbeanstalk describe-environments \
+                      --environment-names "$TARGET_ENV" \
+                      --query 'Environments[0].CNAME' --output text)
+                    curl --fail --silent --show-error "http://$CNAME/healthz"
+                    echo "Deployed healthy version to inactive environment $TARGET_ENV"
+                '''
+            }
+        }
+
+        stage('Promote to production') {
+            when {
+                expression { return params.PROMOTE_AFTER_HEALTH_CHECK }
+            }
+            steps {
+                script {
+                    input message: 'The inactive environment passed its health check. Swap it into production?', ok: 'Swap production traffic'
+                }
+                sh '''
+                    set -eu
+                    ACTIVE_ENV=$(aws elasticbeanstalk describe-environments \
+                      --application-name "$EB_APPLICATION" \
+                      --query "Environments[?CNAME=='$EB_PRODUCTION_CNAME'].EnvironmentName | [0]" \
+                      --output text)
+                    TARGET_ENV=$(cat target-environment.txt)
+                    aws elasticbeanstalk swap-environment-cnames \
+                      --source-environment-name "$TARGET_ENV" \
+                      --destination-environment-name "$ACTIVE_ENV"
+                    echo "Promoted $TARGET_ENV. Keep the former production environment for rollback."
+                '''
+            }
+        }
+    }
+}
