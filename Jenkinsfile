@@ -17,7 +17,7 @@ pipeline {
         string(name: 'EB_ENV_BLUE', defaultValue: 'DocSensei-blue', description: 'Blue environment name')
         string(name: 'EB_ENV_GREEN', defaultValue: 'DocSensei-green', description: 'Green environment name')
         string(name: 'EB_PRODUCTION_CNAME', defaultValue: '', description: 'Stable production Beanstalk CNAME used by GoDaddy www record')
-        booleanParam(name: 'PROMOTE_AFTER_HEALTH_CHECK', defaultValue: false, description: 'After health checks pass, request manual approval and swap production traffic')
+        booleanParam(name: 'PROMOTE_AFTER_HEALTH_CHECK', defaultValue: false, description: 'Promote after health checks; approval is required before swap and before pausing the former production environment')
     }
 
     environment {
@@ -121,6 +121,7 @@ pipeline {
                         }, f, indent=2)
                     PY
                     cp .ebextensions/healthcheck.config deploy-bundle/.ebextensions/
+                    sed "s/ACCOUNT_ID/$AWS_ACCOUNT_ID/g" .ebextensions/secrets.config.example > deploy-bundle/.ebextensions/secrets.config
                     (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
 
                     BUCKET=$(aws elasticbeanstalk create-storage-location --query S3Bucket --output text)
@@ -132,6 +133,32 @@ pipeline {
                       --version-label "$VERSION" \
                       --source-bundle S3Bucket="$BUCKET",S3Key="$KEY" \
                       --process
+                    # A paused environment reports Grey/No Data. Resume the single-instance
+                    # environment before deploying; running environments keep their capacity.
+                    for attempt in $(seq 1 90); do
+                      TARGET_STATUS=$(aws elasticbeanstalk describe-environments \
+                        --environment-names "$TARGET_ENV" \
+                        --query 'Environments[0].Status' --output text)
+                      if [ "$TARGET_STATUS" = "Ready" ]; then break; fi
+                      if [ "$TARGET_STATUS" = "Terminated" ]; then
+                        echo "Target environment is terminated: $TARGET_ENV" >&2
+                        exit 1
+                      fi
+                      sleep 20
+                    done
+                    test "$TARGET_STATUS" = "Ready"
+                    TARGET_HEALTH=$(aws elasticbeanstalk describe-environments \
+                      --environment-names "$TARGET_ENV" \
+                      --query 'Environments[0].Health' --output text)
+                    if [ "$TARGET_HEALTH" = "Grey" ]; then
+                      echo "Resuming paused single-instance environment $TARGET_ENV"
+                      aws elasticbeanstalk update-environment \
+                        --environment-name "$TARGET_ENV" \
+                        --option-settings \
+                          Namespace=aws:autoscaling:asg,OptionName=MinSize,Value=1 \
+                          Namespace=aws:autoscaling:asg,OptionName=MaxSize,Value=1
+                    fi
+
                     aws elasticbeanstalk update-environment \
                       --environment-name "$TARGET_ENV" \
                       --version-label "$VERSION"
@@ -151,6 +178,7 @@ pipeline {
                       sleep 20
                     done
                     test "$STATUS" = "Ready"
+                    test "$HEALTH" = "Green"
                     CNAME=$(aws elasticbeanstalk describe-environments \
                       --environment-names "$TARGET_ENV" \
                       --query 'Environments[0].CNAME' --output text)
@@ -178,7 +206,29 @@ pipeline {
                     aws elasticbeanstalk swap-environment-cnames \
                       --source-environment-name "$TARGET_ENV" \
                       --destination-environment-name "$ACTIVE_ENV"
-                    echo "Promoted $TARGET_ENV. Keep the former production environment for rollback."
+                    printf '%s\n' "$ACTIVE_ENV" > former-production-environment.txt
+                    for attempt in $(seq 1 60); do
+                      if curl --fail --silent "http://$EB_PRODUCTION_CNAME/healthz" >/dev/null; then
+                        echo "Production endpoint is healthy after promotion."
+                        break
+                      fi
+                      sleep 5
+                    done
+                    curl --fail --silent --show-error "http://$EB_PRODUCTION_CNAME/healthz"
+                    echo "Promoted $TARGET_ENV; former production is $ACTIVE_ENV."
+                '''
+                script {
+                    input message: 'Check the production URL and application now. Continue to pause the former production environment to reduce instance charges?', ok: 'Pause former environment'
+                }
+                sh '''
+                    set -eu
+                    FORMER_ENV=$(cat former-production-environment.txt)
+                    aws elasticbeanstalk update-environment \
+                      --environment-name "$FORMER_ENV" \
+                      --option-settings \
+                        Namespace=aws:autoscaling:asg,OptionName=MinSize,Value=0 \
+                        Namespace=aws:autoscaling:asg,OptionName=MaxSize,Value=0
+                    echo "Requested pause of former production environment $FORMER_ENV."
                 '''
             }
         }
