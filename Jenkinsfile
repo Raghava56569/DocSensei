@@ -118,14 +118,14 @@ pipeline {
 
                     mkdir -p deploy-bundle/.ebextensions
                     python3 - "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" <<'PY'
-                    import json, sys
-                    with open('deploy-bundle/Dockerrun.aws.json', 'w', encoding='utf-8') as f:
-                        json.dump({
-                            'AWSEBDockerrunVersion': '1',
-                            'Image': {'Name': sys.argv[1], 'Update': 'true'},
-                            'Ports': [{'ContainerPort': '5000'}]
-                        }, f, indent=2)
-                    PY
+import json, sys
+with open('deploy-bundle/Dockerrun.aws.json', 'w', encoding='utf-8') as f:
+    json.dump({
+        'AWSEBDockerrunVersion': '1',
+        'Image': {'Name': sys.argv[1], 'Update': 'true'},
+        'Ports': [{'ContainerPort': '5000'}]
+    }, f, indent=2)
+PY
                     cp .ebextensions/healthcheck.config deploy-bundle/.ebextensions/
                     sed "s/ACCOUNT_ID/$AWS_ACCOUNT_ID/g" .ebextensions/secrets.config.example > deploy-bundle/.ebextensions/secrets.config
                     (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
