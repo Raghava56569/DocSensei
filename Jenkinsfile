@@ -151,18 +151,27 @@ PY
                     APP_VERSION_STATUS='PROCESSING'
                     for attempt in $(seq 1 60); do
                       APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
+                        --region "$AWS_REGION" \
                         --application-name "$EB_APPLICATION" \
                         --version-labels "$VERSION" \
                         --query 'ApplicationVersions[0].Status' --output text)
                       if [ "$APP_VERSION_STATUS" = "PROCESSED" ]; then break; fi
                       if [ "$APP_VERSION_STATUS" = "FAILED" ]; then
-                        echo "Elastic Beanstalk rejected application version $VERSION" >&2
+                        echo "Elastic Beanstalk rejected application version $VERSION. Version-specific error events:" >&2
+                        aws elasticbeanstalk describe-events \
+                          --region "$AWS_REGION" \
+                          --application-name "$EB_APPLICATION" \
+                          --version-label "$VERSION" \
+                          --severity ERROR \
+                          --query 'Events[].[EventDate,Severity,Message]' \
+                          --output table >&2 || true
                         exit 1
                       fi
                       sleep 5
                     done
                     if [ "$APP_VERSION_STATUS" != "PROCESSED" ]; then
-                      echo "Timed out waiting for application version $VERSION; status=$APP_VERSION_STATUS" >&2
+                      echo "Could not confirm application version $VERSION; status=$APP_VERSION_STATUS." >&2
+                      echo "If status is None, grant elasticbeanstalk:DescribeApplicationVersions on the DocSensei application-version ARN, then retry." >&2
                       exit 1
                     fi
                     # A paused environment reports Grey/No Data. Resume the single-instance
