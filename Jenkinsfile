@@ -82,6 +82,12 @@ pipeline {
                 sh '''
                     set -eu
                     REGISTRY="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com"
+                    # Avoid Docker Desktop's Windows credential helper on the WSL agent.
+                    # This temporary config is removed after login and push complete.
+                    DOCKER_CONFIG=$(mktemp -d)
+                    export DOCKER_CONFIG
+                    cleanup() { rm -rf "$DOCKER_CONFIG"; }
+                    trap cleanup EXIT
                     aws ecr get-login-password --region "$AWS_REGION" \
                       | docker login --username AWS --password-stdin "$REGISTRY"
                     docker push "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG"
