@@ -116,6 +116,9 @@ pipeline {
                     fi
                     echo "$TARGET_ENV" > target-environment.txt
 
+                    # Recreate the bundle so stale config from a previous workspace
+                    # run cannot leak into a new application version.
+                    rm -rf deploy-bundle
                     mkdir -p deploy-bundle/.ebextensions
                     python3 - "$REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" <<'PY'
 import json, sys
@@ -126,7 +129,8 @@ with open('deploy-bundle/Dockerrun.aws.json', 'w', encoding='utf-8') as f:
         'Ports': [{'ContainerPort': '5000'}]
     }, f, indent=2)
 PY
-                    cp .ebextensions/healthcheck.config deploy-bundle/.ebextensions/
+                    # This environment is single-instance with no load balancer, so
+                    # do not add ELB process health-check options to the version bundle.
                     sed "s/ACCOUNT_ID/$AWS_ACCOUNT_ID/g" .ebextensions/secrets.config.example > deploy-bundle/.ebextensions/secrets.config
                     (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
 
@@ -140,6 +144,25 @@ PY
                       --version-label "$VERSION" \
                       --source-bundle S3Bucket="$BUCKET",S3Key="$KEY" \
                       --process
+                    # Version processing is asynchronous. Do not ask an environment
+                    # to deploy the version until Beanstalk has validated it.
+                    APP_VERSION_STATUS='PROCESSING'
+                    for attempt in $(seq 1 60); do
+                      APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
+                        --application-name "$EB_APPLICATION" \
+                        --version-labels "$VERSION" \
+                        --query 'ApplicationVersions[0].Status' --output text)
+                      if [ "$APP_VERSION_STATUS" = "PROCESSED" ]; then break; fi
+                      if [ "$APP_VERSION_STATUS" = "FAILED" ]; then
+                        echo "Elastic Beanstalk rejected application version $VERSION" >&2
+                        exit 1
+                      fi
+                      sleep 5
+                    done
+                    if [ "$APP_VERSION_STATUS" != "PROCESSED" ]; then
+                      echo "Timed out waiting for application version $VERSION; status=$APP_VERSION_STATUS" >&2
+                      exit 1
+                    fi
                     # A paused environment reports Grey/No Data. Resume the single-instance
                     # environment before deploying; running environments keep their capacity.
                     for attempt in $(seq 1 90); do
@@ -170,7 +193,10 @@ PY
                       --environment-name "$TARGET_ENV" \
                       --version-label "$VERSION"
 
-                    for attempt in $(seq 1 90); do
+                    # A new single-instance deployment can briefly report Red while the
+                    # app starts and enhanced health catches up. Allow a 10-minute grace
+                    # period before declaring the target unhealthy.
+                    for attempt in $(seq 1 30); do
                       STATUS=$(aws elasticbeanstalk describe-environments \
                         --environment-names "$TARGET_ENV" \
                         --query 'Environments[0].Status' --output text)
@@ -182,14 +208,19 @@ PY
                         echo "Deployment failed: target environment is terminated" >&2
                         exit 1
                       fi
-                      if [ "$STATUS" = "Ready" ] && [ "$HEALTH" = "Red" ]; then
-                        echo "Deployment failed: status=$STATUS health=$HEALTH" >&2
-                        exit 1
-                      fi
                       sleep 20
                     done
-                    test "$STATUS" = "Ready"
-                    test "$HEALTH" = "Green"
+                    if [ "$STATUS" != "Ready" ] || [ "$HEALTH" != "Green" ]; then
+                      echo "Deployment failed: status=$STATUS health=$HEALTH" >&2
+                      echo "Recent Elastic Beanstalk events for $TARGET_ENV:" >&2
+                      aws elasticbeanstalk describe-events \
+                        --environment-name "$TARGET_ENV" \
+                        --start-time "$(date -u -d '15 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" \
+                        --max-records 20 \
+                        --query 'Events[].[EventDate,Severity,Message]' \
+                        --output table >&2 || true
+                      exit 1
+                    fi
                     CNAME=$(aws elasticbeanstalk describe-environments \
                       --environment-names "$TARGET_ENV" \
                       --query 'Environments[0].CNAME' --output text)
