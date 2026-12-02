@@ -178,7 +178,11 @@ PY
                         --environment-names "$TARGET_ENV" \
                         --query 'Environments[0].Health' --output text)
                       if [ "$STATUS" = "Ready" ] && [ "$HEALTH" = "Green" ]; then break; fi
-                      if [ "$STATUS" = "Terminated" ] || [ "$HEALTH" = "Red" ]; then
+                      if [ "$STATUS" = "Terminated" ]; then
+                        echo "Deployment failed: target environment is terminated" >&2
+                        exit 1
+                      fi
+                      if [ "$STATUS" = "Ready" ] && [ "$HEALTH" = "Red" ]; then
                         echo "Deployment failed: status=$STATUS health=$HEALTH" >&2
                         exit 1
                       fi
