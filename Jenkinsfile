@@ -132,7 +132,9 @@ PY
                     # This environment is single-instance with no load balancer, so
                     # do not add ELB process health-check options to the version bundle.
                     sed "s/ACCOUNT_ID/$AWS_ACCOUNT_ID/g" .ebextensions/secrets.config.example > deploy-bundle/.ebextensions/secrets.config
-                    (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
+                    # Archive paths are explicit so Elastic Beanstalk receives
+                    # Dockerrun.aws.json and .ebextensions directly at bundle root.
+                    (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" Dockerrun.aws.json .ebextensions)
 
                     BUCKET=$(aws elasticbeanstalk create-storage-location --query S3Bucket --output text)
                     GIT_SHORT=$(printf '%s' "$GIT_COMMIT" | cut -c1-8)
