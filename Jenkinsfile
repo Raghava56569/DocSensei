@@ -131,7 +131,8 @@ PY
                     (cd deploy-bundle && zip -qr "../deploy-${BUILD_NUMBER}.zip" .)
 
                     BUCKET=$(aws elasticbeanstalk create-storage-location --query S3Bucket --output text)
-                    VERSION="docsensei-${BUILD_NUMBER}-${GIT_COMMIT:0:8}"
+                    GIT_SHORT=$(printf '%s' "$GIT_COMMIT" | cut -c1-8)
+                    VERSION="docsensei-${BUILD_NUMBER}-${GIT_SHORT}"
                     KEY="application-versions/$VERSION.zip"
                     aws s3 cp "deploy-${BUILD_NUMBER}.zip" "s3://$BUCKET/$KEY"
                     aws elasticbeanstalk create-application-version \
