@@ -220,6 +220,7 @@ PY
                           --region "$AWS_REGION" \
                           --application-name "$EB_APPLICATION" \
                           --version-label "$VERSION" \
+                          --severity ERROR \
                           --query 'Events[].[EventDate,Severity,Message]' \
                           --output table >&2 || true
                         exit 1
