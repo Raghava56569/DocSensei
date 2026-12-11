@@ -24,7 +24,6 @@ pipeline {
 
     environment {
         ECR_REPOSITORY = 'docsensei'
-        // Jenkins BUILD_NUMBER is available when the pipeline starts.
         IMAGE_TAG = "build-${env.BUILD_NUMBER}"
         AWS_ACCESS_KEY_ID = credentials('docsensei-aws-access-key-id')
         AWS_SECRET_ACCESS_KEY = credentials('docsensei-aws-secret-access-key')
@@ -200,7 +199,6 @@ PY
                       --source-bundle "S3Bucket=$BUCKET,S3Key=$KEY"
 
                     # A source bundle created without --process should be UNPROCESSED.
-                    # Wait for it to appear before deploying it.
                     APP_VERSION_STATUS='UNKNOWN'
                     for attempt in $(seq 1 60); do
                       APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
@@ -303,43 +301,44 @@ PY
                       --environment-name "$TARGET_ENV" \
                       --version-label "$VERSION"
 
-                    # Allow up to ten minutes for deployment and health reporting.
+                    # Require Beanstalk to report this exact version as running.
                     STATUS='Unknown'
                     HEALTH='Unknown'
+                    RUNNING_VERSION='Unknown'
 
                     for attempt in $(seq 1 30); do
-                      STATUS=$(aws elasticbeanstalk describe-environments \
+                      ENV_STATE=$(aws elasticbeanstalk describe-environments \
                         --region "$AWS_REGION" \
                         --environment-names "$TARGET_ENV" \
-                        --query 'Environments[0].Status' \
+                        --query 'Environments[0].[Status,Health,VersionLabel]' \
                         --output text)
 
-                      HEALTH=$(aws elasticbeanstalk describe-environments \
-                        --region "$AWS_REGION" \
-                        --environment-names "$TARGET_ENV" \
-                        --query 'Environments[0].Health' \
-                        --output text)
+                      STATUS=$(printf '%s\\n' "$ENV_STATE" | awk '{print $1}')
+                      HEALTH=$(printf '%s\\n' "$ENV_STATE" | awk '{print $2}')
+                      RUNNING_VERSION=$(printf '%s\\n' "$ENV_STATE" | awk '{print $3}')
 
-                      if [ "$STATUS" = "Ready" ] && [ "$HEALTH" = "Green" ]; then
+                      if [ "$STATUS" = "Ready" ] && \
+                         [ "$HEALTH" = "Green" ] && \
+                         [ "$RUNNING_VERSION" = "$VERSION" ]; then
                         break
                       fi
 
                       if [ "$STATUS" = "Terminated" ] || [ "$STATUS" = "None" ]; then
-                        echo "Deployment target became unavailable: $TARGET_ENV (status=$STATUS)." >&2
+                        echo "Target environment is unavailable: $TARGET_ENV (status=$STATUS)." >&2
                         exit 1
                       fi
 
                       sleep 20
                     done
 
-                    if [ "$STATUS" != "Ready" ] || [ "$HEALTH" != "Green" ]; then
-                      echo "Deployment did not reach healthy state: status=$STATUS health=$HEALTH" >&2
-                      echo "Recent Elastic Beanstalk events for $TARGET_ENV:" >&2
+                    if [ "$STATUS" != "Ready" ] || \
+                       [ "$HEALTH" != "Green" ] || \
+                       [ "$RUNNING_VERSION" != "$VERSION" ]; then
+                      echo "Deployment not confirmed: status=$STATUS health=$HEALTH running_version=$RUNNING_VERSION expected_version=$VERSION" >&2
 
                       aws elasticbeanstalk describe-events \
                         --region "$AWS_REGION" \
                         --environment-name "$TARGET_ENV" \
-                        --start-time "$(date -u -d '15 minutes ago' +%Y-%m-%dT%H:%M:%SZ)" \
                         --max-records 30 \
                         --query 'Events[].[EventDate,Severity,Message]' \
                         --output table >&2 || true
@@ -353,8 +352,17 @@ PY
                       --query 'Environments[0].CNAME' \
                       --output text)
 
-                    curl --fail --silent --show-error "http://$CNAME/healthz"
-                    echo "Healthy deployment completed on inactive environment $TARGET_ENV."
+                    HEALTH_BODY=$(curl --fail --silent --show-error "http://$CNAME/healthz")
+
+                    printf '%s' "$HEALTH_BODY" | python3 -c '
+import json
+import sys
+
+response = json.load(sys.stdin)
+sys.exit(0 if response.get("status") == "ok" else 1)
+'
+
+                    echo "DocSensei version $VERSION is running and its health endpoint passed."
                 '''
             }
         }
@@ -393,16 +401,47 @@ PY
 
                     printf '%s\\n' "$ACTIVE_ENV" > former-production-environment.txt
 
+                    # Confirm the production CNAME resolves to the new version.
+                    PRODUCTION_ENV='None'
+                    PRODUCTION_VERSION='None'
+
                     for attempt in $(seq 1 60); do
-                      if curl --fail --silent \
-                        "http://$EB_PRODUCTION_CNAME/healthz" >/dev/null; then
+                      PRODUCTION_ENV=$(aws elasticbeanstalk describe-environments \
+                        --region "$AWS_REGION" \
+                        --application-name "$EB_APPLICATION" \
+                        --query "Environments[?CNAME=='$EB_PRODUCTION_CNAME'].EnvironmentName | [0]" \
+                        --output text)
+
+                      if [ -n "$PRODUCTION_ENV" ] && [ "$PRODUCTION_ENV" != "None" ]; then
+                        PRODUCTION_VERSION=$(aws elasticbeanstalk describe-environments \
+                          --region "$AWS_REGION" \
+                          --environment-names "$PRODUCTION_ENV" \
+                          --query 'Environments[0].VersionLabel' \
+                          --output text)
+                      fi
+
+                      if [ "$PRODUCTION_VERSION" = "$VERSION" ]; then
                         break
                       fi
+
                       sleep 5
                     done
 
-                    curl --fail --silent --show-error \
-                      "http://$EB_PRODUCTION_CNAME/healthz"
+                    if [ "$PRODUCTION_VERSION" != "$VERSION" ]; then
+                      echo "Production CNAME is not serving expected version $VERSION; current version=$PRODUCTION_VERSION." >&2
+                      exit 1
+                    fi
+
+                    PRODUCTION_HEALTH=$(curl --fail --silent --show-error \
+                      "http://$EB_PRODUCTION_CNAME/healthz")
+
+                    printf '%s' "$PRODUCTION_HEALTH" | python3 -c '
+import json
+import sys
+
+response = json.load(sys.stdin)
+sys.exit(0 if response.get("status") == "ok" else 1)
+'
 
                     echo "Promoted $TARGET_ENV. Former production environment: $ACTIVE_ENV."
                 '''
