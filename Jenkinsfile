@@ -190,55 +190,22 @@ PY
                     aws s3 cp "deploy-${BUILD_NUMBER}.zip" "s3://$BUCKET/$KEY" \
                       --region "$AWS_REGION"
 
-                    # Pre-process the S3 source bundle so Beanstalk validates
-                    # Dockerrun.aws.json and .ebextensions before any environment update.
+                    # This S3 source bundle contains an already-built ECR image.
+                    # Let the target environment validate it during deployment so failures
+                    # are reported in that environment's events.
                     aws elasticbeanstalk create-application-version \
                       --region "$AWS_REGION" \
                       --application-name "$EB_APPLICATION" \
                       --version-label "$VERSION" \
-                      --source-bundle "S3Bucket=$BUCKET,S3Key=$KEY" \
-                      --process
+                      --source-bundle "S3Bucket=$BUCKET,S3Key=$KEY"
 
-                    APP_VERSION_STATUS='PROCESSING'
-                    for attempt in $(seq 1 60); do
-                      APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
-                        --region "$AWS_REGION" \
-                        --application-name "$EB_APPLICATION" \
-                        --version-labels "$VERSION" \
-                        --query 'ApplicationVersions[0].Status' \
-                        --output text)
-
-                      echo "Beanstalk version $VERSION validation status: $APP_VERSION_STATUS"
-
-                      if [ "$APP_VERSION_STATUS" = "PROCESSED" ]; then
-                        break
-                      fi
-
-                      if [ "$APP_VERSION_STATUS" = "FAILED" ]; then
-                        echo "Elastic Beanstalk rejected application version $VERSION during source-bundle validation." >&2
-                        aws elasticbeanstalk describe-events \
-                          --region "$AWS_REGION" \
-                          --application-name "$EB_APPLICATION" \
-                          --version-label "$VERSION" \
-                          --severity ERROR \
-                          --query 'Events[].[EventDate,Severity,Message]' \
-                          --output table >&2 || true
-                        exit 1
-                      fi
-
-                      sleep 5
-                    done
-
-                    if [ "$APP_VERSION_STATUS" != "PROCESSED" ]; then
-                      echo "Timed out validating application version $VERSION; status=$APP_VERSION_STATUS." >&2
-                      aws elasticbeanstalk describe-events \
-                        --region "$AWS_REGION" \
-                        --application-name "$EB_APPLICATION" \
-                        --version-label "$VERSION" \
-                        --query 'Events[].[EventDate,Severity,Message]' \
-                        --output table >&2 || true
-                      exit 1
-                    fi
+                    APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
+                      --region "$AWS_REGION" \
+                      --application-name "$EB_APPLICATION" \
+                      --version-labels "$VERSION" \
+                      --query 'ApplicationVersions[0].Status' \
+                      --output text)
+                    echo "Created Beanstalk application version $VERSION (processing status: $APP_VERSION_STATUS)."
                     # Wait for the inactive environment to be ready.
                     for attempt in $(seq 1 90); do
                       TARGET_STATUS=$(aws elasticbeanstalk describe-environments \
