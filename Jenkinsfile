@@ -190,16 +190,16 @@ PY
                     aws s3 cp "deploy-${BUILD_NUMBER}.zip" "s3://$BUCKET/$KEY" \
                       --region "$AWS_REGION"
 
-                    # Processing is optional for a source bundle in S3.
-                    # Beanstalk validates the configuration during deployment.
+                    # Pre-process the S3 source bundle so Beanstalk validates
+                    # Dockerrun.aws.json and .ebextensions before any environment update.
                     aws elasticbeanstalk create-application-version \
                       --region "$AWS_REGION" \
                       --application-name "$EB_APPLICATION" \
                       --version-label "$VERSION" \
-                      --source-bundle "S3Bucket=$BUCKET,S3Key=$KEY"
+                      --source-bundle "S3Bucket=$BUCKET,S3Key=$KEY" \
+                      --process
 
-                    # A source bundle created without --process should be UNPROCESSED.
-                    APP_VERSION_STATUS='UNKNOWN'
+                    APP_VERSION_STATUS='PROCESSING'
                     for attempt in $(seq 1 60); do
                       APP_VERSION_STATUS=$(aws elasticbeanstalk describe-application-versions \
                         --region "$AWS_REGION" \
@@ -208,13 +208,14 @@ PY
                         --query 'ApplicationVersions[0].Status' \
                         --output text)
 
-                      if [ "$APP_VERSION_STATUS" = "PROCESSED" ] || \
-                         [ "$APP_VERSION_STATUS" = "UNPROCESSED" ]; then
+                      echo "Beanstalk version $VERSION validation status: $APP_VERSION_STATUS"
+
+                      if [ "$APP_VERSION_STATUS" = "PROCESSED" ]; then
                         break
                       fi
 
                       if [ "$APP_VERSION_STATUS" = "FAILED" ]; then
-                        echo "Elastic Beanstalk marked application version $VERSION as FAILED." >&2
+                        echo "Elastic Beanstalk rejected application version $VERSION during source-bundle validation." >&2
                         aws elasticbeanstalk describe-events \
                           --region "$AWS_REGION" \
                           --application-name "$EB_APPLICATION" \
@@ -227,12 +228,16 @@ PY
                       sleep 5
                     done
 
-                    if [ "$APP_VERSION_STATUS" != "PROCESSED" ] && \
-                       [ "$APP_VERSION_STATUS" != "UNPROCESSED" ]; then
-                      echo "Could not confirm application version $VERSION; status=$APP_VERSION_STATUS." >&2
+                    if [ "$APP_VERSION_STATUS" != "PROCESSED" ]; then
+                      echo "Timed out validating application version $VERSION; status=$APP_VERSION_STATUS." >&2
+                      aws elasticbeanstalk describe-events \
+                        --region "$AWS_REGION" \
+                        --application-name "$EB_APPLICATION" \
+                        --version-label "$VERSION" \
+                        --query 'Events[].[EventDate,Severity,Message]' \
+                        --output table >&2 || true
                       exit 1
                     fi
-
                     # Wait for the inactive environment to be ready.
                     for attempt in $(seq 1 90); do
                       TARGET_STATUS=$(aws elasticbeanstalk describe-environments \
